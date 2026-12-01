@@ -5,6 +5,8 @@ brain/memory/
 brain/device-profile.md
 brain/audit.log
 brain/.claude/
+brain/.codex/
+brain/AGENTS.md
 brain/.cache/
 
 # Python / editors / backups
