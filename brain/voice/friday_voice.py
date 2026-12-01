@@ -91,6 +91,10 @@ ADDRESS_RE = re.compile(r"(?:^|[.!?…]\s+)\W*fri\s*-?\s*day\b(?!'?s)", re.I)
 TRAILING = {"and", "but", "or", "so", "um", "uh", "umm", "uhh", "hmm", "like", "the", "a", "an", "to", "of", "for",
             "with", "my", "your", "is", "are", "was", "if", "because", "then", "that", "which", "about", "in", "on",
             "at", "from", "into", "can", "could", "would", "should", "will", "i", "we", "you", "it's", "it", "also"}
+# Whisper often hears "Hey/Hi Friday" in an Indian accent as "Day Friday", "My Friday", "I'm Friday": one short word
+# right before "Friday" at the very start of the clip counts too (never "…last Friday", "…by Friday").
+LEAD_WAKE_RE = re.compile(r"^\W*((a|ay|eh|hay|hai|high|day|they|may|my|i'?m|yo|oi|k|kay)\W{0,2}\s+)?fri\s*-?\s*day\b(?!'?s)", re.I)
+STRICT_LEADS = {"a", "ay", "eh", "hay", "hai", "high", "i'm", "im", "oi", "k", "kay"}   # sound like "hey/hi", rarely open a video line
 NEAR_WAKE_RE = re.compile(r"\b(hey|hi|okay|ok|hay)\W{0,2}\s*(fri\w*|fry\w*|fre\w*|phra\w*)", re.I)
 LEADING_WAKE_RE = re.compile(r"^\W*((hey|hi|okay|ok|hay)\W*\s*)?fri\s*-?\s*day\b(?!s)\W*", re.I)
 # Words Whisper should expect from you. Biasing the decoder like this fixes most jargon errors.
@@ -406,7 +410,7 @@ class Engines:
         except Exception as e:
             log("piper unavailable:", e)
 
-    def transcribe(self, pcm, quick=False, prompt=True, live=False, preview=False):
+    def transcribe(self, pcm, quick=False, prompt=True, live=False, preview=False, wake=False):
         # quick (wake checks) and preview (live text while you talk) run on the tiny model with its own lock,
         # so the final transcription never waits behind them.
         fast = (quick or preview) and self.wake_whisper is not None
@@ -421,7 +425,7 @@ class Engines:
         with (self._wake_lock if fast else self._lock):
             segs, _ = model.transcribe(
                 audio, language="en", beam_size=1 if (quick or live) else 5, vad_filter=False,
-                initial_prompt="Hey Friday." if quick else (VOCAB if prompt else None),
+                initial_prompt="Hey Friday." if (quick or wake) else (VOCAB if prompt else None),
                 condition_on_previous_text=False, without_timestamps=True)
             text = " ".join(s.text.strip() for s in segs).strip()
         if text.lower().strip(" .!?,") in HALLUCINATIONS and len(pcm) < RATE * 2 * 2:
@@ -665,6 +669,9 @@ class Voice:
         self.ring = collections.deque(maxlen=int(2.6 * RATE / CHUNK))   # last ~2.6 s, for wake verification
         self.noise = 0.002                                                # adaptive noise floor (raw mic level)
         self.wake_rec = None
+        self.wake_rec2 = None                   # the same listener, levelled to the room's noise: soft calls it would miss
+        self.calm = 0                           # chunks in a row at the noise floor (a pause: start the listeners fresh)
+        self.gain = 1.0                         # the gain agc() applied to the last chunk
         self.cmd_rec = None
         self.speaker = None
         self.speak_stop = threading.Event()
@@ -696,6 +703,7 @@ class Voice:
         if learn:
             self.peak = max(r, self.peak * 0.996)
         g = min(MAX_GAIN, max(1.0, 0.12 / max(self.peak, 0.004)))
+        self.gain = g if g > 1.05 else 1.0
         if g <= 1.05 or self.e.np is None:
             return chunk
         a = self.e.np.frombuffer(chunk, dtype=self.e.np.int16).astype(self.e.np.float32) * g
@@ -823,8 +831,7 @@ class Voice:
 
     def after_listen(self):
         self.cmd_rec = None
-        if self.wake_rec is not None:
-            self.wake_rec.Reset()
+        self.reset_wake()
         self.ring.clear()
         self.raw_ring.clear()
         if not self.wake_on or self.state == self.MUTED:
@@ -978,6 +985,13 @@ class Voice:
         return t
 
     # ----- wake word
+    def reset_wake(self):
+        # New recognizers, not Reset(): Reset() keeps Vosk's internal adaptation, which drifts over minutes of
+        # room noise and talk until "Friday" stops registering. In tests the same 24 calls scored 11/24 or
+        # 23/24 depending only on what had played before them; fresh ones score the same every time (~0.2 ms each).
+        self.wake_rec = self.new_wake_rec()
+        self.wake_rec2 = self.new_wake_rec()
+
     def on_idle_chunk(self, chunk, raw):
         self.ring.append(chunk)
         self.raw_ring.append(raw)
@@ -985,33 +999,50 @@ class Voice:
         self.levels.append(raw)
         if len(self.levels) >= 10:
             self.noise = sorted(self.levels)[len(self.levels) // 5]
-        if self.wake_rec is None:
-            self.wake_rec = self.new_wake_rec()
+        if self.wake_rec is None or self.wake_rec2 is None:
+            self.reset_wake()
+        # A pause (0.6 s at the noise floor) ends whatever was being said: start the listeners fresh for the next thing.
+        self.calm = self.calm + 1 if raw < self.noise * 2.0 else 0
+        if self.calm == 6:
+            self.reset_wake()
+        # Two listeners. The first hears the auto-gained mic, which a loud moment (Friday talking, music, a cough)
+        # turns down for a while. The second is levelled to the room's noise floor instead, so a soft "hey Friday"
+        # right after something loud still comes through. Together: 23/24 test calls vs 19/24 for the first alone.
+        loud = chunk
+        if self.e.np is not None:
+            want = min(MAX_GAIN, max(1.0, 0.02 / max(self.noise, 1e-4)))
+            k = want / self.gain
+            if abs(k - 1.0) > 0.05:
+                a = self.e.np.frombuffer(chunk, dtype=self.e.np.int16).astype(self.e.np.float32) * k
+                self.e.np.clip(a, -32768, 32767, out=a)
+                loud = a.astype(self.e.np.int16).tobytes()
         hit, strong = False, False
-        if self.wake_rec.AcceptWaveform(bytes(chunk)):
-            res = json.loads(self.wake_rec.Result())
-            txt = res.get("text", "")
-            confs = [w.get("conf", 0) for w in res.get("result", []) if w.get("word") == "friday"]
-            if txt and txt != "[unk]":
-                debug("vosk final:", repr(txt), "conf", confs)
-            if confs and any(p in txt for p in WAKE_PHRASES):
-                hit, strong = True, max(confs) >= 0.85 or txt.strip().count(" ") >= 1
-        else:
-            p = json.loads(self.wake_rec.PartialResult()).get("partial", "")
-            if any(ph in p for ph in WAKE_PHRASES):
-                hit = True
-                strong = any(ph in p for ph in WAKE_PHRASES[:3])     # "hey/okay/hi friday", not just "friday"
+        for rec, data in ((self.wake_rec, bytes(chunk)), (self.wake_rec2, loud)):
+            if rec.AcceptWaveform(data):
+                res = json.loads(rec.Result())
+                txt = res.get("text", "")
+                confs = [w.get("conf", 0) for w in res.get("result", []) if w.get("word") == "friday"]
+                if txt and txt != "[unk]":
+                    debug("vosk final:", repr(txt), "conf", confs)
+                if confs and any(p in txt for p in WAKE_PHRASES):
+                    hit = True
+                    strong = strong or max(confs) >= 0.85 or txt.strip().count(" ") >= 1
+            else:
+                p = json.loads(rec.PartialResult()).get("partial", "")
+                if any(ph in p for ph in WAKE_PHRASES):
+                    hit = True
+                    strong = strong or any(ph in p for ph in WAKE_PHRASES[:3])     # "hey/okay/hi friday", not just "friday"
         now = time.time()
         if not hit or now - self.last_wake < 2.0 or now - self.last_check < 1.0:
             return
         # Each check runs Whisper, which is the expensive part. When something keeps sounding like "Friday"
         # (a video, a call, music), only clear "hey Friday"s are checked, and less often.
         if now < self.wake_hold_until:
-            self.wake_rec.Reset()
+            self.reset_wake()
             return
         recent = [t for t in self.rejects if now - t < 90]
         if SENSITIVITY == "low" and not strong:
-            self.wake_rec.Reset()
+            self.reset_wake()
             return
         # With a video/music playing or after a few false wakes, a plain "Friday" still gets checked (the check is
         # cheap now, ~0.5 s on the tiny model), but strictly: Whisper must hear "hey/okay/hi Friday".
@@ -1019,7 +1050,7 @@ class Voice:
         self.verify_strict = (len(recent) >= (4 if SENSITIVITY == "high" else 2) or self.media_playing(now)) and not strong
         if len(recent) >= 4 and now - self.last_check < 4.0:
             return
-        self.wake_rec.Reset()
+        self.reset_wake()
         self.last_check = now
         if self.e.whisper is None:
             return                                  # still warming up: never wake on a guess
@@ -1064,7 +1095,7 @@ class Voice:
         else:
             txt = json.loads(self.wake_rec.PartialResult()).get("partial", "")
         if any(ph in txt for ph in WAKE_PHRASES[:3]) and now - self.last_check > 2.0:   # "hey/okay/hi friday" only
-            self.wake_rec.Reset()
+            self.wake_rec = self.new_wake_rec()
             self.last_check = now
             self.barge_due = now + VERIFY_AFTER
 
@@ -1092,7 +1123,28 @@ class Voice:
         except Exception as e:
             heard = "(error %s)" % e
         strict = getattr(self, "verify_strict", False)
-        ok = bool(WAKE_RE.search(heard) or (not strict and ADDRESS_RE.search(heard.strip())))
+
+        def passes(h):
+            h = h.strip()
+            if WAKE_RE.search(h):
+                return True
+            if not strict:
+                return bool(ADDRESS_RE.search(h) or LEAD_WAKE_RE.search(h))
+            # strict (music/video on): a misheard "hey/hi" ("I'm Friday", "A Friday") still counts when it opens
+            # a short utterance — a video line rarely starts that way — but a bare "Friday" doesn't
+            m = LEAD_WAKE_RE.search(h)
+            return bool(m and m.group(2) and m.group(2).lower() in STRICT_LEADS and len(h.split()) <= 5)
+        ok = passes(heard)
+        if not ok and self.e.whisper is not None and lid == self.listen_id:
+            # second opinion from the bigger model (~1 s): the tiny one mishears ~1 in 7 real calls
+            # ("Okay Friday" -> "What is Friday?"), and a missed call is worse than a short wait
+            try:
+                again = self.e.transcribe(audio, live=True, wake=True) or ""
+            except Exception:
+                again = ""
+            if passes(again):
+                debug("wake check: tiny heard %s, base heard %s" % (said(heard), said(again)))
+                ok, heard = True, again
         if not ok and not strict and SENSITIVITY == "high" and NEAR_WAKE_RE.search(heard):
             ok = True                              # "Hey, Fri…", "hey Freddy": close enough when you asked for eager
         if lid == self.listen_id:                  # a late answer about an older check must not decide this one
@@ -1245,8 +1297,7 @@ class Voice:
                 self.ring.clear()
                 self.raw_ring.clear()
                 self.barge_due = self.barge_result = None
-                if self.wake_rec is not None:
-                    self.wake_rec.Reset()
+                self.reset_wake()
                 emit("speaking", on=False)
 
     def stop_speaking(self):
