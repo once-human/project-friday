@@ -179,7 +179,7 @@ def start():
         with open(PIDF, "w") as f:
             f.write(str(p.pid))
         touch()
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--reap"], stdin=subprocess.DEVNULL,
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--reap", str(p.pid)], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     end = time.time() + 6
     while time.time() < end:
@@ -237,9 +237,9 @@ def stop():
             pass
 
 
-def reap():
-    """Stop the server once it has sat unused for KEEP seconds (frees its ~1.2 GB)."""
-    while running_pid():
+def reap(pid):
+    """Stop the server once it has sat unused for KEEP seconds (frees its ~1.2 GB). One reaper per server."""
+    while running_pid() == pid:
         try:
             idle = time.time() - float(open(USED).read().strip())
         except (OSError, ValueError):
@@ -277,7 +277,7 @@ def route(text):
 def main():
     a = sys.argv[1:]
     if a[:1] == ["--reap"]:
-        return reap()
+        return reap(int(a[1]) if len(a) > 1 and a[1].isdigit() else running_pid())
     if a[:1] == ["--stop"]:
         return stop()
     if a[:1] == ["--status"]:
