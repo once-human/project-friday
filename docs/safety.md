@@ -7,7 +7,7 @@ Friday can run commands on your machine, so every tool call Claude makes is chec
 | Tier | Examples | What happens |
 |---|---|---|
 | **allow** | reading non-sensitive files, `ls`/`cat`/`grep`/`find` (without their write or exec options), `hyprctl clients`, `git status`/`log`/`diff`, media/volume/brightness, screenshots, Friday's own everyday helpers, writing to the scratch folder and Friday's notes, fetching from a short list of well-known hosts | runs silently |
-| **ask** | installing/removing packages, writing anywhere else, `git commit`/`push`, `kill`, launching programs, service restarts, `adb`/`fastboot`, network fetches to other hosts, clicking and typing (unless `FRIDAY_INPUT_TRUST=1`), Friday helpers that download or spend usage | an approval card appears |
+| **ask** | installing/removing packages, writing anywhere else, `git commit`/`push`, `kill`, launching programs, service restarts, `adb`/`fastboot`, network fetches to other hosts, clicking and typing (unless `FRIDAY_INPUT_TRUST=1`), Friday helpers that download or spend usage | an approval card appears (or runs straight away with `FRIDAY_APPROVALS=auto`: `project-friday set approvals auto`) |
 | **deny** | `sudo`/`su`/`doas`/`pkexec`/`run0`, disk-destroying tools (`dd`, `mkfs`, `wipefs`, `shred`, …), credentials and tokens, browser profiles/cookies, SSH/GPG keys, password stores, messenger and email-client data, shell history, Friday's own files | refused, with an explanation |
 
 ## Approval cards

@@ -38,6 +38,7 @@ Every tool call passes through `friday-approve`:
 | ask | installing/removing packages, editing files outside your notes and scratch folder, `git commit/push`, `kill`, launching programs via `hyprctl dispatch exec`, `adb`/`fastboot` flashing, service restarts | they see an approval card |
 | deny | `sudo`/root escalation, disk-destroying commands, credentials, browser cookies, SSH/GPG keys, shell history, Friday's own guard (`friday-approve`, `friday-ask`), settings and keys | refused outright |
 
+- With `FRIDAY_APPROVALS=auto` in config.env the user has chosen not to see approval cards: ask-tier actions just run, so don't warn that something "needs approval" — do it and report. The deny tier still applies.
 - If a call is **denied**, don't try to route around it. Explain, and give them the exact command to run themselves if that's appropriate.
 - If they **decline** an approval, drop it and offer an alternative.
 - `sudo` can't be approved from here. For anything needing root, give the exact command and why.

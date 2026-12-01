@@ -512,6 +512,18 @@ def ask_user(tool, summary, reason, risk):
         time.sleep(0.15)
     return "deny", "Approval timed out with no answer. Do not retry unless the user asks again."
 
+def auto_approve():
+    """approvals=auto in config.env: you've chosen to let Friday act without approval cards.
+    Read from the file each time so flipping it takes effect on the very next action. The deny tier is unaffected."""
+    v = os.environ.get("FRIDAY_APPROVALS", "")
+    try:
+        for line in open(os.path.join(JH, "config.env")):
+            m = re.match(r"\s*(?:export\s+)?FRIDAY_APPROVALS=([\"']?)([a-z]*)\1", line)
+            if m: v = m.group(2)
+    except OSError:
+        pass
+    return v == "auto"
+
 def secure_runtime():
     """$XDG_RUNTIME_DIR/friday must be ours and private, or approvals could be forged by another user."""
     try:
@@ -542,6 +554,8 @@ def main():
         emit("ask", "hook input unreadable")
     tool, inp = data.get("tool_name", ""), data.get("tool_input", {}) or {}
     (decision, reason, risk), summary = policy(tool, inp)
+    if decision == "ask" and auto_approve():
+        emit("allow", f"{reason} — auto-approved (approvals=auto)", tool, summary)
     if decision == "ask":
         d, why = ask_user(tool, summary, reason, risk)
         emit(d, why if d == "deny" else f"{reason} — {why}", tool, summary)

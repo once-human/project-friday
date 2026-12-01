@@ -62,6 +62,8 @@ S = [
     # -- privacy and background activity
     ("phrases", "FRIDAY_PHRASES", ["on", "off"], "on", "let Claude refresh on-device phrasings (one small call a week)", False),
     ("usage-check", "FRIDAY_USAGE", ["on", "off"], "on", "show your Claude usage rings (asks Anthropic every few minutes)", False),
+    ("approvals", "FRIDAY_APPROVALS", ["ask", "auto"], "ask", "auto: Friday acts without approval cards (blocked things "
+     "like sudo, credentials and its own guard stay blocked)", False),
     ("input-trust", "FRIDAY_INPUT_TRUST", ["0", "1"], "0", "1: let Friday click and type without an approval card", False),
 ]
 BY = {s[0]: s for s in S}
