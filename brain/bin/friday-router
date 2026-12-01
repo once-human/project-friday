@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""friday-router — a tiny model on this laptop that understands loosely worded everyday commands.
+
+    friday-router "it's way too quiet"      prints: volume up
+    friday-router "explain monads"          prints: NONE
+
+It never answers anything itself. It only rewrites a short request into ONE command friday-local already knows
+(from a fixed list, enforced by a grammar), or NONE, and every rewrite must also be backed by a word you
+actually said ("weather" needs weather/rain/hot/…), so a small model's guess can't turn "write an email" into
+"what's the date". friday-local then runs that command. No Claude, no internet, no usage.
+
+Runtime: llama.cpp's llama-server with a small Qwen3 model (FRIDAY_ROUTER_MODEL, FRIDAY_LLAMA_SERVER), started
+on demand, its prompt kept as a saved cache so a cold start is quick, and stopped again after
+FRIDAY_ROUTER_KEEP seconds unused (default 120) so it doesn't sit in your RAM.
+    friday-router --status | --stop | --warm
+"""
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+FH = os.environ.get("FRIDAY_HOME", os.path.join(HOME, ".local/share/friday"))
+RT = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp/friday-%d" % os.getuid(), "friday")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "friday", "router")
+PORT = int(os.environ.get("FRIDAY_ROUTER_PORT", "8091"))
+URL = "http://127.0.0.1:%d" % PORT
+PIDF = os.path.join(RT, "router.pid")
+USED = os.path.join(RT, "router.used")
+BUDGET = float(os.environ.get("FRIDAY_ROUTER_BUDGET", "5.5"))     # seconds; friday-local's caller gives up at 8
+
+
+def load_config():
+    try:
+        for line in open(os.path.join(FH, "config.env")):
+            m = re.match(r"\s*(?:export\s+)?(FRIDAY_[A-Z_]+)=(.*)", line)
+            if m and m.group(1) not in os.environ:
+                os.environ[m.group(1)] = m.group(2).split(" #")[0].strip().strip("'\"")
+    except OSError:
+        pass
+
+
+load_config()
+KEEP = float(os.environ.get("FRIDAY_ROUTER_KEEP", "120"))
+
+
+def find(env, patterns):
+    v = os.environ.get(env, "")
+    if v:
+        v = os.path.expanduser(v)
+        return v if os.path.exists(v) else None
+    for p in patterns:
+        hits = sorted(glob.glob(os.path.expanduser(p)))
+        if hits:
+            return hits[-1]
+    return None
+
+
+SERVER = find("FRIDAY_LLAMA_SERVER", ["~/.local/opt/llama.cpp/*/llama-server", "/usr/bin/llama-server", "/usr/local/bin/llama-server"])
+MODEL = find("FRIDAY_ROUTER_MODEL", ["~/.local/share/friday-models/Qwen3-1.7B-*.gguf", "~/.local/share/friday-models/*.gguf"])
+
+SYSTEM = """You turn what someone said to their laptop assistant into ONE short command from this list, or NONE.
+
+volume up | volume down | volume <0-100> | mute | unmute
+brightness up | brightness down | brightness <0-100>
+pause | resume | next song | previous song
+play <music or artist>
+open <app or website name>
+go to workspace <1-10>
+close this window | fullscreen | minimize this window | move this window to the other screen
+pop the video out to the tv | close the pop up
+lock the screen | take a screenshot
+what time is it | what's the date | battery | weather | wifi status
+set a timer for <number> minutes
+turn on bluetooth | turn off bluetooth | turn on wifi | turn off wifi
+
+Answer NONE for questions about the world, writing, coding, messages or emails to people, files, projects, anything with more than one step, and anything not clearly on the list."""
+SHOTS = [("it's way too loud", "volume down"), ("i can barely hear it", "volume up"), ("can't hear anything, crank it", "volume up"),
+         ("kill the sound", "mute"), ("skip this track", "next song"), ("fire up spotify", "open spotify"),
+         ("the screen is too dark", "brightness up"), ("put on some lofi", "play lofi"), ("chuck on some arijit", "play arijit"),
+         ("what's the capital of france", "NONE"), ("tell mom i'll be late on whatsapp", "NONE"), ("write an email to my boss", "NONE"),
+         ("fix the bug in my build", "NONE"), ("how much juice is left", "battery"), ("summarize this page", "NONE"),
+         ("shove this onto the tv", "move this window to the other screen"), ("is it gonna rain", "weather"),
+         ("who won the match", "NONE"), ("get rid of this window", "close this window")]
+GRAMMAR = r'''root ::= "NONE" | "volume up" | "volume down" | "volume " n | "mute" | "unmute" | "brightness up" | "brightness down" | "brightness " n | "pause" | "resume" | "next song" | "previous song" | "play " w | "open " w | "go to workspace " n | "close this window" | "fullscreen" | "minimize this window" | "move this window to the other screen" | "pop the video out to the tv" | "close the pop up" | "lock the screen" | "take a screenshot" | "what time is it" | "what's the date" | "battery" | "weather" | "wifi status" | "set a timer for " n " minutes" | "turn on bluetooth" | "turn off bluetooth" | "turn on wifi" | "turn off wifi"
+n ::= [0-9] [0-9]? [0-9]?
+w ::= [a-z0-9] [a-z0-9 .'&-]{0,38}'''
+
+# A rewrite only counts if what you said backs it up. (A 1-2B model is good at paraphrase, not at saying no.)
+CUES = [
+    (r"^volume (up|down|\d+)$|^(un)?mute$", r"volume|loud|quiet|sound|hear|audio|crank|turn (it |this |that )?(up|down)|shut up|silen|mute|noise|deaf|blast"),
+    (r"^brightness", r"bright|dim|dark|glare|screen.*(light|lit)|blinding|light"),
+    (r"^(pause|resume|next song|previous song)$", r"pause|stop|resume|continue|play|song|track|music|skip|next|previous|back|tune|unpause"),
+    (r"^play ", r"play|put on|chuck on|throw on|stick on|listen|music|song|tunes|banger|track|vibe"),
+    (r"^open ", None),                      # the app name has to be something you said (checked below)
+    (r"^go to workspace", r"workspace|desktop|space"),
+    (r"^close this window$", r"close|kill|quit|get rid|shut|exit|bin|nuke"),
+    (r"^fullscreen$", r"full|big|whole screen|maximi"),
+    (r"^minimize this window$", r"minimi|hide|tuck|away"),
+    (r"^move this window to the other screen$", r"tv|telly|screen|monitor|display|over there|other side"),
+    (r"^pop the video out", r"video|pop|pip|picture|youtube|movie|tv"),
+    (r"^close the pop up$", r"pop|pip|picture|video|mini"),
+    (r"^lock the screen$", r"lock"),
+    (r"^take a screenshot$", r"screen ?shot|capture|snap|grab (the )?screen|print"),
+    (r"^what time is it$", r"time|clock|o'clock|late|early"),
+    (r"^what's the date$", r"date|day|today"),
+    (r"^battery$", r"battery|juice|charge|charging|power|plug"),
+    (r"^weather$", r"weather|rain|hot|cold|temperature|forecast|sunny|umbrella|humid|degrees|outside|snow|wind"),
+    (r"^wifi status$", r"wi-?fi|internet|network|online|connected|connection"),
+    (r"^set a timer", r"timer|minutes?|countdown|mins?\b"),
+    (r"bluetooth$", r"bluetooth|headphones|buds|earphones|headset|speaker|airpods"),
+    (r"wifi$", r"wi-?fi|internet|network|online|offline"),
+]
+# Clearly a Claude job: don't even ask the small model.
+NOT_MINE = re.compile(r"\b(write|draft|email|e-mail|message|text|reply|explain|why|how (do|does|can|to|would|should)|what (is|are|was|were|does)|"
+                      r"who|whose|which|summar|translate|code|coding|bug|debug|fix|build|deploy|commit|push|project|repo|file|folder|"
+                      r"document|research|compare|plan|idea|think|tell me about|search for|find|look up|news|price|cost|call)\b")
+
+
+def backed(cmd, said):
+    if cmd == "NONE":
+        return True
+    for pat, cue in CUES:
+        if re.search(pat, cmd):
+            if cue is None:
+                name = cmd.split(" ", 1)[1].strip()
+                return bool(name) and all(w in said for w in name.split())
+            return re.search(cue, said) is not None
+    return False
+
+
+def prompt(q):
+    p = "<|im_start|>system\n" + SYSTEM + "<|im_end|>\n"
+    for a, b in SHOTS:
+        p += "<|im_start|>user\n" + a + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" + b + "<|im_end|>\n"
+    return p + "<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def post(path, body, timeout):
+    req = urllib.request.Request(URL + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=timeout).read() or b"{}")
+
+
+def healthy(timeout=0.4):
+    try:
+        return json.loads(urllib.request.urlopen(URL + "/health", timeout=timeout).read()).get("status") == "ok"
+    except Exception:
+        return False
+
+
+def running_pid():
+    try:
+        pid = int(open(PIDF).read().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def start():
+    """Start llama-server (detached) plus its idle reaper. Returns once it's healthy, or False."""
+    if healthy():
+        return True
+    if not (SERVER and MODEL):
+        return False
+    os.makedirs(RT, mode=0o700, exist_ok=True)
+    os.makedirs(CACHE, exist_ok=True)
+    if not running_pid():
+        threads = str(max(2, min(4, os.cpu_count() or 4)))
+        log = open(os.path.join(RT, "router.log"), "ab")
+        p = subprocess.Popen([SERVER, "-m", MODEL, "--host", "127.0.0.1", "--port", str(PORT), "-c", "2048", "-t", threads,
+                              "-np", "1", "--no-webui", "--slot-save-path", CACHE + "/"],
+                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(PIDF, "w") as f:
+            f.write(str(p.pid))
+        touch()
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--reap"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    end = time.time() + 6
+    while time.time() < end:
+        if healthy(0.3):
+            restore()
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def cache_name():
+    import hashlib
+    key = hashlib.sha1((os.path.basename(MODEL or "") + prompt("")).encode()).hexdigest()[:12]
+    return "prefix-%s.bin" % key
+
+
+def restore():
+    """Reload the saved prompt cache, so a cold start doesn't re-read the whole instruction block (~10 s on a CPU)."""
+    if os.path.exists(os.path.join(CACHE, cache_name())):
+        try:
+            post("/slots/0?action=restore", {"filename": cache_name()}, 5)
+        except Exception:
+            pass
+
+
+def save():
+    try:
+        post("/slots/0?action=save", {"filename": cache_name()}, 10)
+    except Exception:
+        pass
+
+
+def touch():
+    try:
+        with open(USED, "w") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+
+
+def stop():
+    pid = running_pid()
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    for f in (PIDF, USED):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+
+
+def reap():
+    """Stop the server once it has sat unused for KEEP seconds (frees its ~1.2 GB)."""
+    while running_pid():
+        try:
+            idle = time.time() - float(open(USED).read().strip())
+        except (OSError, ValueError):
+            idle = KEEP + 1
+        if idle > KEEP:
+            stop()
+            return
+        time.sleep(min(15, max(2, KEEP - idle + 1)))
+
+
+def route(text):
+    said = re.sub(r"\s+", " ", text.lower().strip())
+    if not said or len(said.split()) > 12 or NOT_MINE.search(said) or os.environ.get("FRIDAY_ROUTER", "on") == "off":
+        return "NONE"
+    t0 = time.time()
+    if not start():
+        return "NONE"
+    touch()
+    left = BUDGET - (time.time() - t0)
+    if left < 1:
+        return "NONE"
+    fresh = not os.path.exists(os.path.join(CACHE, cache_name()))
+    try:
+        r = post("/completion", {"prompt": prompt(said), "n_predict": 16, "temperature": 0, "grammar": GRAMMAR,
+                                 "cache_prompt": True}, left)
+    except Exception:
+        return "NONE"
+    touch()
+    if fresh:
+        save()
+    cmd = (r.get("content") or "").strip()
+    return cmd if cmd != "NONE" and backed(cmd, said) else "NONE"
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["--reap"]:
+        return reap()
+    if a[:1] == ["--stop"]:
+        return stop()
+    if a[:1] == ["--status"]:
+        print(json.dumps({"server": SERVER, "model": MODEL, "running": bool(running_pid()), "healthy": healthy()}))
+        return
+    if a[:1] == ["--warm"]:                     # load it and build the prompt cache (first run is the slow one)
+        if start():
+            post("/completion", {"prompt": prompt("hi"), "n_predict": 1, "cache_prompt": True}, 120)
+            save()
+            touch()
+        return
+    print(route(" ".join(a)))
+
+
+if __name__ == "__main__":
+    main()

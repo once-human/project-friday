@@ -1448,9 +1448,36 @@ def main():
             raise
         except Exception as e:
             print("friday-local: %s failed: %r" % (skill.__name__, e), file=sys.stderr)
+    # Nothing matched as worded: the tiny on-device model may recognise it as one of the above ("it's way too
+    # quiet" -> "volume up"). It only ever picks from the same everyday commands; anything else stays Claude's.
+    alt = rewrite(t)
+    if alt:
+        os.environ["FRIDAY_LOCAL_PART"] = "1"
+        for skill in SKILLS:
+            try:
+                skill(alt)
+            except SystemExit:
+                raise
+            except Exception as e:
+                print("friday-local: %s failed: %r" % (skill.__name__, e), file=sys.stderr)
     if not online() and not offline_brain():
         reply("offline", say("offline"))
     decline()                                  # Claude, or offline: Friday's on-device model (friday-fallback)
+
+
+def rewrite(t):
+    router = os.path.join(BIN, "friday-router")
+    if os.environ.get("FRIDAY_ROUTER", "on") == "off" or not os.access(router, os.X_OK) or len(t.split()) > 12:
+        return None
+    try:
+        r = subprocess.run([sys.executable, router, t], capture_output=True, text=True, timeout=6.5)
+        alt = (r.stdout or "").strip()
+    except Exception:
+        return None
+    if not alt or alt == "NONE" or alt == t:
+        return None
+    print("friday-local: router: %r -> %r" % (t, alt), file=sys.stderr)
+    return alt
 
 
 # "open chrome and go to youtube", "pause the music then lock the screen": each part done on-device, in order.

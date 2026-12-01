@@ -131,6 +131,19 @@ project-friday voice test      # say something; it should repeat it back
 
 Tune it in `brain/config.env` (model size, voice, silence before it stops listening, wake word on/off).
 
+## Who answers what
+
+Friday spends your Claude usage only when a request needs thinking:
+
+| Layer | Handles | Cost |
+|---|---|---|
+| **On-device skills** (`friday-local`) | time, timers, volume, media, apps and sites, windows and workspaces, two-part commands ("open Chrome and go to YouTube") | none, instant |
+| **Tiny local model** (`friday-router`) | the same everyday commands said loosely ("it's way too quiet", "shove this onto the TV"). It only rewrites into one of those commands or passes; every rewrite has to be backed by a word you said | none, ~1 s; loads on demand, leaves memory after 2 minutes |
+| **Claude Sonnet, medium effort** | everything else | your plan |
+| **Opus / other efforts** | say "use opus", "high effort", "max effort", "think harder"; sticks for that chat | your plan |
+
+The tiny model needs llama.cpp's `llama-server` and a small GGUF model (Qwen3 1.7B Q4 is ~1.1 GB): it looks in `~/.local/opt/llama.cpp/*/` and `~/.local/share/friday-models/`, or set `FRIDAY_LLAMA_SERVER` / `FRIDAY_ROUTER_MODEL`. `friday-router --warm` builds its prompt cache once so later cold starts are quick; `project-friday set router off` turns it off. Change the defaults with `project-friday set claude-model` / `claude-effort`.
+
 ## Offline brain
 
 Friday's everyday skills never needed Claude or the internet. The **offline brain** covers the rest: a free, open model running **on your laptop** that takes over whenever you're offline, your Claude limit runs out, or Claude is down. No account, no API keys, no usage limits, free forever, and nothing leaves your machine. The installer offers it and lets you pick the size (it never downloads gigabytes without asking); add or change it any time:
