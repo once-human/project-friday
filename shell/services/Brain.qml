@@ -75,6 +75,9 @@ Singleton {
 
     // ---------------------------------------------------------------- visibility
     function show() {
+        // Start the on-device command model loading now (a no-op when it's already up), so it's ready by the time
+        // you've finished saying what you want: its cold start is ~5 s, about as long as a sentence.
+        if (!root.shown && root.localEnabled) Quickshell.execDetached([root.binDir + "friday-router", "--ensure"]);
         // A chat that finished while you were away is filed into History; you open to a fresh one.
         if (!root.shown && !proc.running && !root.approval && root.messages.count > 0) root.archiveChat();
         root.shown = true;

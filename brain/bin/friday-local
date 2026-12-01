@@ -1157,9 +1157,16 @@ def k_window(t):
         if re.fullmatch(pat, t):
             code, _ = run([wm, "window", act])
             return reply("window", say(phrase)) if code == 0 else None
-    if re.fullmatch(r"(move|send|throw|put|shift|push) (it|this|that|this window|the window|this app|the app)( over)? (to|on|onto) (the )?"
-                    r"(tv|telly|other (screen|monitor|display)|second (screen|monitor|display)|external (screen|monitor|display)|"
-                    r"big screen|laptop( screen)?|main (screen|monitor|display))", t):
+    m = re.fullmatch(r"(move|send|throw|put|shift|push|cast|chuck|shove) (it|this|that|this window|the window|this app|the app|"
+                     r"(?:the |my )?([a-z][a-z0-9 ]{1,20}?)(?: window| app)?)( over)? (to|on|onto) (the )?"
+                     r"(tv|telly|other (screen|monitor|display)|second (screen|monitor|display)|external (screen|monitor|display)|"
+                     r"big screen|laptop( screen)?|main (screen|monitor|display))", t)
+    if m:
+        app = (m.group(3) or "").strip()
+        if app and len(app.split()) <= 2:           # "put chrome on the tv": bring Chrome forward, then move it
+            code, _ = run([wm, "focus", APP_ALIAS.get(app, app)])
+            if code != 0:
+                return None
         code, _ = run([wm, "window", "screen"])
         return reply("window", say("win_screen")) if code == 0 else None
     m = re.fullmatch(r"(move|send|throw) (it|this|this window|the window|that) to (workspace )?(\d{1,2}|[a-z]+)", t)

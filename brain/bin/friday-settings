@@ -39,7 +39,7 @@ S = [
     ("local-skills", "FRIDAY_LOCAL", ["on", "off"], "on", "answer everyday things on the laptop first (time, timers, volume, music…)", False),
     ("router", "FRIDAY_ROUTER", ["on", "off"], "on", "a tiny on-device model also catches loosely worded everyday commands "
      "(needs llama-server + a small GGUF model; see the README)", False),
-    ("router-keep", "FRIDAY_ROUTER_KEEP", None, "120", "seconds the tiny model stays in memory after it was last used", False),
+    ("router-keep", "FRIDAY_ROUTER_KEEP", None, "300", "seconds the tiny model stays in memory after it was last used", False),
     # -- voice
     ("speak", "FRIDAY_SPEAK", ["on", "off"], "on", "read answers aloud when you talk to Friday", True),
     ("tts", "FRIDAY_TTS", ["auto", "neural", "piper"], "auto",

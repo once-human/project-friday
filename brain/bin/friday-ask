@@ -132,7 +132,10 @@ args=(-p --output-format stream-json --verbose --include-partial-messages
       --settings "$SETTINGS"
       --add-dir "$HOME"
       --allowedTools "Read,Glob,Grep,WebSearch,WebFetch"
-      --append-system-prompt "$SURFACE")
+      --append-system-prompt "$SURFACE"
+      # Start fast: skip what a Friday turn never uses (your global Claude Code hooks, MCP servers such as Figma,
+      # Chrome, skills). Measured ~0.6 s to ready instead of 1.2-3.7 s. Friday's guard comes in via --settings above.
+      --setting-sources project,local --strict-mcp-config --no-chrome --disable-slash-commands)
 # Model and effort: Sonnet at medium unless you ask for another ("use opus", "high effort"); a choice you make
 # sticks for the rest of that chat (friday-model).
 read -r MODEL EFFORT < <(FRIDAY_SESSION="${FRIDAY_SESSION:-}" FRIDAY_VOICE="${FRIDAY_VOICE:-}" FRIDAY_MODEL="${FRIDAY_MODEL:-}" \

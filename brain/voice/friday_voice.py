@@ -820,6 +820,7 @@ class Voice:
         self.voiced = 0.0
         self.heard_at = None
         self.last_voice = None
+        self.spec = None                        # a transcription started early, in the pause after you spoke
         self.reset_partials()
         if chime_on and not quiet:
             play(self.sound_soft if followup else self.sound_on)
@@ -906,7 +907,8 @@ class Voice:
                 emit("partial", text=self.clean(cur))
         # every ~1.2 s, Whisper re-reads what you've said so far; its text replaces Vosk's rough guess
         if (not self.pending and not self.rolling and self.heard_at is not None and self.e.whisper is not None
-                and now - self.last_roll > 1.2 and len(self.utt) > RATE * 2):
+                and now - self.last_roll > 1.2 and len(self.utt) > RATE * 2
+                and now - (self.last_voice or now) < 0.25):   # in a pause the final transcription gets the CPU instead
             self.rolling, self.last_roll = True, now
             threading.Thread(target=self._roll, args=(bytes(self.utt), self.listen_id), daemon=True).start()
         # "you're talking": real words from Vosk, or at least ~0.6 s of voice at a real speaking level
@@ -930,6 +932,15 @@ class Voice:
         need = SILENCE_END + (0.9 if last in TRAILING else 0.0)
         if (self.heard_at is not None and quiet_for >= need) or now - self.started > MAX_UTTERANCE:
             self.finish()
+            return
+        # Most pauses are the end. Start the final transcription 0.3 s into one instead of after the full wait:
+        # if you carry on talking it's simply thrown away, if not the text is (nearly) ready when the wait ends.
+        if (self.heard_at is not None and quiet_for >= 0.3 and self.e.whisper is not None
+                and (self.spec is None or (self.spec["mark"] != self.last_voice and self.spec["done"].is_set()))):
+            spec = {"mark": self.last_voice, "words": self.clean(cur), "lid": self.listen_id, "text": None,
+                    "done": threading.Event()}
+            self.spec = spec
+            threading.Thread(target=self._spec, args=(spec, bytes(self.utt)), daemon=True).start()
 
     def reset_partials(self):
         self.partial = ""
@@ -948,10 +959,21 @@ class Voice:
             emit("partial", text=t + " …", accurate=True)
         self.rolling = False
 
+    def _spec(self, spec, pcm):
+        try:
+            spec["text"] = self.e.transcribe(pcm)
+        except Exception:
+            spec["text"] = None
+        spec["done"].set()
+
     def finish(self):
         play(self.sound_off)
         emit("transcribing")
         t_end = time.time()
+        # still good if nothing was said since it started: no new voice at all, or only a noise blip (same words)
+        spec = self.spec if (self.spec and self.spec["lid"] == self.listen_id and (
+            self.spec["mark"] == self.last_voice or self.spec["words"] == self.clean(self.partial))) else None
+        self.spec = None
         self.wake_hold_until = t_end + 1.5
         pcm = bytes(self.utt)
         fallback = self.partial
@@ -961,11 +983,14 @@ class Voice:
         text = None
         if self.e.whisper is None:
             self.e.load_whisper()
-        try:
-            text = self.e.transcribe(pcm)
-        except Exception as e:
-            log("whisper failed:", e)
-        debug("final transcribed in %.2fs" % (time.time() - t_end))
+        if spec is not None and spec["done"].wait(4.0) and spec["text"]:
+            text = spec["text"]                     # started in the pause and nothing was said since: use it
+        else:
+            try:
+                text = self.e.transcribe(pcm)
+            except Exception as e:
+                log("whisper failed:", e)
+        debug("final transcribed in %.2fs%s" % (time.time() - t_end, " (started early)" if spec is not None else ""))
         self.wake_hold_until = time.time() + 1.0   # the tail of your request (and our chime) isn't a new "Hey Friday"
         text = self.clean(text if text else fallback)
         self.release_held(discard=bool(text))      # you said something new: the old answer's speech is stale

@@ -11,8 +11,8 @@ actually said ("weather" needs weather/rain/hot/…), so a small model's guess c
 
 Runtime: llama.cpp's llama-server with a small Qwen3 model (FRIDAY_ROUTER_MODEL, FRIDAY_LLAMA_SERVER), started
 on demand, its prompt kept as a saved cache so a cold start is quick, and stopped again after
-FRIDAY_ROUTER_KEEP seconds unused (default 120) so it doesn't sit in your RAM.
-    friday-router --status | --stop | --warm
+FRIDAY_ROUTER_KEEP seconds unused (default 300) so it doesn't sit in your RAM.
+    friday-router --status | --stop | --warm | --ensure   (--ensure: start it if it isn't running, nothing else)
 """
 import glob
 import json
@@ -46,7 +46,7 @@ def load_config():
 
 
 load_config()
-KEEP = float(os.environ.get("FRIDAY_ROUTER_KEEP", "120"))
+KEEP = float(os.environ.get("FRIDAY_ROUTER_KEEP", "300"))
 
 
 def find(env, patterns):
@@ -103,19 +103,51 @@ CUES = [
     (r"^fullscreen$", r"full|big|whole screen|maximi"),
     (r"^minimize this window$", r"minimi|hide|tuck|away"),
     (r"^move this window to the other screen$", r"tv|telly|screen|monitor|display|over there|other side"),
-    (r"^pop the video out", r"video|pop|pip|picture|youtube|movie|tv"),
+    (r"^pop the video out", r"video|pop|pip|picture|youtube|movie|clip|film"),
     (r"^close the pop up$", r"pop|pip|picture|video|mini"),
     (r"^lock the screen$", r"lock"),
     (r"^take a screenshot$", r"screen ?shot|capture|snap|grab (the )?screen|print"),
     (r"^what time is it$", r"time|clock|o'clock|late|early"),
     (r"^what's the date$", r"date|day|today"),
     (r"^battery$", r"battery|juice|charge|charging|power|plug"),
-    (r"^weather$", r"weather|rain|hot|cold|temperature|forecast|sunny|umbrella|humid|degrees|outside|snow|wind"),
+    (r"^weather$", r"weather|rain|hot|cold|temperature|forecast|sunny|umbrella|humid|degrees|outside|snow|\bwindy?\b"),
     (r"^wifi status$", r"wi-?fi|internet|network|online|connected|connection"),
     (r"^set a timer", r"timer|minutes?|countdown|mins?\b"),
     (r"bluetooth$", r"bluetooth|headphones|buds|earphones|headset|speaker|airpods"),
     (r"wifi$", r"wi-?fi|internet|network|online|offline"),
 ]
+# "open <name>" is backed by the name itself (checked in backed()); before the model runs, an opening verb has to be there.
+OPEN_CUE = r"\b(open|launch|start|fire up|pull up|bring up|load|boot|get me|show me|run)\b"
+
+# Every command the grammar can produce, with an example of it, so a request only offers the model the commands
+# that what you said could back. Nothing backed at all = no model call (instant NONE, straight to Claude).
+ALTS = [('"volume up"', "volume up"), ('"volume down"', "volume down"), ('"volume " n', "volume 50"), ('"mute"', "mute"),
+        ('"unmute"', "unmute"), ('"brightness up"', "brightness up"), ('"brightness down"', "brightness down"),
+        ('"brightness " n', "brightness 50"), ('"pause"', "pause"), ('"resume"', "resume"), ('"next song"', "next song"),
+        ('"previous song"', "previous song"), ('"play " w', "play x"), ('"open " w', "open x"),
+        ('"go to workspace " n', "go to workspace 2"), ('"close this window"', "close this window"),
+        ('"fullscreen"', "fullscreen"), ('"minimize this window"', "minimize this window"),
+        ('"move this window to the other screen"', "move this window to the other screen"),
+        ('"pop the video out to the tv"', "pop the video out to the tv"), ('"close the pop up"', "close the pop up"),
+        ('"lock the screen"', "lock the screen"), ('"take a screenshot"', "take a screenshot"),
+        ('"what time is it"', "what time is it"), ('"what\'s the date"', "what's the date"), ('"battery"', "battery"),
+        ('"weather"', "weather"), ('"wifi status"', "wifi status"), ('"set a timer for " n " minutes"', "set a timer for 5 minutes"),
+        ('"turn on bluetooth"', "turn on bluetooth"), ('"turn off bluetooth"', "turn off bluetooth"),
+        ('"turn on wifi"', "turn on wifi"), ('"turn off wifi"', "turn off wifi")]
+
+
+def possible(said):
+    """The grammar alternatives that what you said could back."""
+    out = []
+    for alt, sample in ALTS:
+        for pat, cue in CUES:
+            if re.search(pat, sample):
+                if re.search(OPEN_CUE if cue is None else cue, said):
+                    out.append(alt)
+                break
+    return out
+
+
 # Clearly a Claude job: don't even ask the small model.
 NOT_MINE = re.compile(r"\b(write|draft|email|e-mail|message|text|reply|explain|why|how (do|does|can|to|would|should)|what (is|are|was|were|does)|"
                       r"who|whose|which|summar|translate|code|coding|bug|debug|fix|build|deploy|commit|push|project|repo|file|folder|"
@@ -254,6 +286,9 @@ def route(text):
     said = re.sub(r"\s+", " ", text.lower().strip())
     if not said or len(said.split()) > 12 or NOT_MINE.search(said) or os.environ.get("FRIDAY_ROUTER", "on") == "off":
         return "NONE"
+    alts = possible(said)
+    if not alts:
+        return "NONE"                      # nothing it could say would be backed: skip the model entirely
     t0 = time.time()
     if not start():
         return "NONE"
@@ -263,7 +298,8 @@ def route(text):
         return "NONE"
     fresh = not os.path.exists(os.path.join(CACHE, cache_name()))
     try:
-        r = post("/completion", {"prompt": prompt(said), "n_predict": 16, "temperature": 0, "grammar": GRAMMAR,
+        r = post("/completion", {"prompt": prompt(said), "n_predict": 16, "temperature": 0,
+                                 "grammar": 'root ::= "NONE" | ' + " | ".join(alts) + "\n" + GRAMMAR.split("\n", 1)[1],
                                  "cache_prompt": True}, left)
     except Exception:
         return "NONE"
@@ -282,6 +318,10 @@ def main():
         return stop()
     if a[:1] == ["--status"]:
         print(json.dumps({"server": SERVER, "model": MODEL, "running": bool(running_pid()), "healthy": healthy()}))
+        return
+    if a[:1] == ["--ensure"]:                   # Friday was just called: have it loaded before the request arrives
+        if os.environ.get("FRIDAY_ROUTER", "on") != "off" and start():
+            touch()
         return
     if a[:1] == ["--warm"]:                     # load it and build the prompt cache (first run is the slow one)
         if start():
