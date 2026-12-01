@@ -34,6 +34,9 @@ CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache
 
 # ---------------------------------------------------------------- settings (config.env exports these)
 STT_MODEL = os.environ.get("FRIDAY_STT_MODEL", "small.en")
+# The wake-word check only has to tell "Hey Friday" from everything else, so it runs on a tiny model of its own:
+# ~0.5 s per check on a 4-core laptop instead of ~3 s with small.en (which still hears what you actually ask).
+WAKE_MODEL = os.environ.get("FRIDAY_WAKE_MODEL", "tiny.en")
 STT_DEVICE = os.environ.get("FRIDAY_STT_DEVICE", "auto")          # auto | cpu | cuda
 WAKE_ON = os.environ.get("FRIDAY_WAKE", "on") != "off"
 SPEAK_ON = os.environ.get("FRIDAY_SPEAK", "on") != "off"
@@ -61,7 +64,7 @@ UNLOAD_AFTER = float(os.environ.get("FRIDAY_VOICE_UNLOAD", "5")) * 60
 SENSITIVITY = os.environ.get("FRIDAY_WAKE_SENSITIVITY", "normal")
 # Say "Hey Friday" while Friday is talking to cut in (strict check, so its own voice doesn't trigger it).
 BARGE_IN = os.environ.get("FRIDAY_BARGE_IN", "on") != "off"
-VERIFY_AFTER = 0.6        # keep listening this long after the wake word before checking it (so "…Friday" isn't cut off)
+VERIFY_AFTER = 0.4        # keep listening this long after the wake word before checking it (so "…Friday" isn't cut off)
 VERIFY_TIMEOUT = 10.0
 
 
@@ -188,8 +191,13 @@ class Mic:
         self.thread = None
 
     def cmd(self):
+        # Raw PCM only. PipeWire 1.6+ writes a Sun .au file (a header plus big-endian samples) to stdout unless
+        # told --raw, which reads as pure noise here: the wake word then never fires. Old pw-record without
+        # --raw falls through to parecord, which has always been raw.
         if shutil.which("pw-record"):
-            return ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+            help_text = subprocess.run(["pw-record", "--help"], capture_output=True, text=True).stdout
+            if "--raw" in help_text:
+                return ["pw-record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
         if shutil.which("parecord"):
             return ["parecord", "--raw", "--rate=%d" % RATE, "--channels=1", "--format=s16le"]
         return None
@@ -248,6 +256,7 @@ class Engines:
     def __init__(self):
         self.vosk_model = None
         self.whisper = None
+        self.wake_whisper = None              # tiny model for the wake check (see WAKE_MODEL)
         self.piper = None
         self.piper_rate = 22050
         self.neural_down_until = 0.0
@@ -255,6 +264,7 @@ class Engines:
         self.neural_ok = None
         self.np = None
         self._lock = threading.Lock()
+        self._wake_lock = threading.Lock()      # wake checks never queue behind a long transcription
         self._load_lock = threading.Lock()
         self._piper_lock = threading.Lock()
         self.used = time.time()                 # last time a model did any work (for unloading when idle)
@@ -267,6 +277,7 @@ class Engines:
         if self.whisper is not None and not keep_whisper and not self._lock.locked():
             with self._load_lock:
                 self.whisper = None
+                self.wake_whisper = None
             freed.append("whisper")
         if self.piper is not None:
             with self._piper_lock:
@@ -324,8 +335,13 @@ class Engines:
                 except Exception:
                     return WhisperModel(name, **kw)
 
+            if WAKE_MODEL and WAKE_MODEL != STT_MODEL:
+                try:
+                    self.wake_whisper = load(WAKE_MODEL)
+                except Exception as e:
+                    log("wake model unavailable (%s); checking with %s" % (e, STT_MODEL))
             self.whisper = load(STT_MODEL)
-            log("whisper ready:", STT_MODEL, dev, ct)
+            log("whisper ready:", STT_MODEL, "+ wake check:", WAKE_MODEL if self.wake_whisper else "same", dev, ct)
         except Exception as e:
             log("whisper unavailable:", e)
 
@@ -347,8 +363,11 @@ class Engines:
         except Exception as e:
             log("piper unavailable:", e)
 
-    def transcribe(self, pcm, quick=False, prompt=True, live=False):
-        model = self.whisper
+    def transcribe(self, pcm, quick=False, prompt=True, live=False, preview=False):
+        # quick (wake checks) and preview (live text while you talk) run on the tiny model with its own lock,
+        # so the final transcription never waits behind them.
+        fast = (quick or preview) and self.wake_whisper is not None
+        model = self.wake_whisper if fast else self.whisper
         if model is None or self.np is None or not pcm:
             return None
         self.used = time.time()
@@ -356,7 +375,7 @@ class Engines:
         peak = float(self.np.max(self.np.abs(audio))) if audio.size else 0.0
         if 0 < peak < 0.5:                                  # quiet mic: bring speech up to a healthy level
             audio *= min(MAX_GAIN, 0.5 / peak)
-        with self._lock:
+        with (self._wake_lock if fast else self._lock):
             segs, _ = model.transcribe(
                 audio, language="en", beam_size=1 if (quick or live) else 5, vad_filter=False,
                 initial_prompt="Hey Friday." if quick else (VOCAB if prompt else None),
@@ -715,6 +734,7 @@ class Voice:
         self.listen_id = getattr(self, "listen_id", 0) + 1
         self.verify = None
         self.verify_due = None
+        self.verify_retried = False
         self.voiced = 0.0
         self.heard_at = None
         self.last_voice = None
@@ -756,6 +776,12 @@ class Voice:
                     emit("wake")
                     if self.partial and self.clean(self.partial):
                         emit("partial", text=self.clean(self.partial))
+                elif not getattr(self, "verify_retried", False) and re.fullmatch(r"\W*(hey|hi|okay|ok|hay)?\W*", heard or "", re.I):
+                    # Caught on "Hey…" before "Friday" was even said: look again with a little more audio.
+                    self.verify_retried = True
+                    self.verify = None
+                    self.verify_due = now + 0.5
+                    debug("wake check heard only %s; checking again with more audio" % said(heard))
                 else:
                     self.rejects.append(now)
                     log("wake rejected (heard %s, level %.4f%s)" % (said(heard), self.cand_peak, ", quiet" if self.quiet else ""))
@@ -833,7 +859,7 @@ class Voice:
 
     def _roll(self, pcm, lid):
         try:
-            t = self.clean(self.e.transcribe(pcm, live=True) or "")
+            t = self.clean(self.e.transcribe(pcm, live=True, preview=True) or "")
         except Exception:
             t = ""
         if lid == self.listen_id and self.state == self.LISTEN and t:
@@ -844,7 +870,8 @@ class Voice:
     def finish(self):
         play(self.sound_off)
         emit("transcribing")
-        self.wake_hold_until = time.time() + 1.5
+        t_end = time.time()
+        self.wake_hold_until = t_end + 1.5
         pcm = bytes(self.utt)
         fallback = self.partial
         self.reset_partials()
@@ -857,6 +884,8 @@ class Voice:
             text = self.e.transcribe(pcm)
         except Exception as e:
             log("whisper failed:", e)
+        debug("final transcribed in %.2fs" % (time.time() - t_end))
+        self.wake_hold_until = time.time() + 1.0   # the tail of your request (and our chime) isn't a new "Hey Friday"
         text = self.clean(text if text else fallback)
         self.release_held(discard=bool(text))      # you said something new: the old answer's speech is stale
         if text:
@@ -910,9 +939,10 @@ class Voice:
         if SENSITIVITY == "low" and not strong:
             self.wake_rec.Reset()
             return
-        if (len(recent) >= (4 if SENSITIVITY == "high" else 2) or self.media_playing(now)) and not strong:
-            self.wake_rec.Reset()
-            return
+        # With a video/music playing or after a few false wakes, a plain "Friday" still gets checked (the check is
+        # cheap now, ~0.5 s on the tiny model), but strictly: Whisper must hear "hey/okay/hi Friday".
+        # (Dropping these made real calls vanish whenever YouTube was on: Vosk often reports "friday" first.)
+        self.verify_strict = (len(recent) >= (4 if SENSITIVITY == "high" else 2) or self.media_playing(now)) and not strong
         if len(recent) >= 4 and now - self.last_check < 4.0:
             return
         self.wake_rec.Reset()
@@ -925,7 +955,8 @@ class Voice:
         # flash on videos and random talk.) Audio keeps buffering meanwhile, so "Friday, open Chrome" in
         # one breath still works.
         self.cand_peak = max(list(self.raw_ring)[-15:] or [raw])
-        debug("candidate: strong=%s level %.4f noise %.4f -> checking" % (strong, self.cand_peak, self.noise))
+        debug("candidate: strong=%s%s level %.4f noise %.4f -> checking" % (
+            strong, " (strict: media/false wakes)" if self.verify_strict else "", self.cand_peak, self.noise))
         self.begin_listen(chime_on=True, pending=True, quiet=True)
         # check a moment later, with the audio after the word too: a "Hey Fri-" cut short was the main reason
         # real wakes were heard as just "Hey."
@@ -986,8 +1017,9 @@ class Voice:
             heard = self.e.transcribe(audio, quick=True) or ""
         except Exception as e:
             heard = "(error %s)" % e
-        ok = bool(WAKE_RE.search(heard) or ADDRESS_RE.search(heard.strip()))
-        if not ok and SENSITIVITY == "high" and NEAR_WAKE_RE.search(heard):
+        strict = getattr(self, "verify_strict", False)
+        ok = bool(WAKE_RE.search(heard) or (not strict and ADDRESS_RE.search(heard.strip())))
+        if not ok and not strict and SENSITIVITY == "high" and NEAR_WAKE_RE.search(heard):
             ok = True                              # "Hey, Fri…", "hey Freddy": close enough when you asked for eager
         if lid == self.listen_id:                  # a late answer about an older check must not decide this one
             self.verify = (ok, heard)
