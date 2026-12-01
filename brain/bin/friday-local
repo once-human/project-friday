@@ -79,7 +79,28 @@ RAW = ARGS[ARGS.index("--") + 1] if "--" in ARGS and ARGS.index("--") + 1 < len(
 
 
 # ---------------------------------------------------------------- helpers
+# FRIDAY_LOCAL_DRY=1: say what would happen without doing it (tests, and the router's checks). Reads still run.
+DRY = os.environ.get("FRIDAY_LOCAL_DRY") == "1"
+READ_ONLY = re.compile(r"^(get-volume|status|metadata|position|-l|--list|info|get|active|windows|monitors|name|now|"
+                       r"taste|-g|g|show|list|radio|connection|device|dev)$")
+
+
+def acts(cmd):
+    """Would this command change something? (read-only queries still run in a dry run)"""
+    if not DRY:
+        return False
+    args = [str(a) for a in cmd[1:]]
+    first = next((a for a in args if not a.startswith("-") or a in ("-l", "-g")), "")
+    base = os.path.basename(str(cmd[0]))
+    if base in ("cat", "date", "iwgetid", "upower", "acpi", "curl", "sensors", "free", "nproc", "ip", "hostname"):
+        return False
+    return not READ_ONLY.match(first)
+
+
 def run(cmd, timeout=6):
+    if acts(cmd):
+        print("DRY:", " ".join(map(str, cmd)), file=sys.stderr)
+        return 0, ""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout or "").strip()
@@ -88,6 +109,9 @@ def run(cmd, timeout=6):
 
 
 def spawn(cmd):
+    if DRY:
+        print("DRY:", " ".join(map(str, cmd)), file=sys.stderr)
+        return True
     try:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return True
@@ -184,6 +208,9 @@ P = {
     "win_float": ["Toggled floating.", "Done."],
     "win_min": ["Tucked it away.", "Minimized."],
     "win_pin": ["Pinned it on top.", "Done, it stays on top."],
+    "win_screen": ["Sent it to the other screen.", "Moved it over.", "There, on the other screen."],
+    "pip_on": ["Popping it out to the TV.", "Video's on the TV now."],
+    "pip_off": ["Back in the browser.", "Brought it back."],
     "win_move": ["Moved it to workspace {n}.", "Sent it to workspace {n}."],
     "win_focus": ["Here's {app}.", "Switched to {app}."],
     "ip": ["Your local IP is {local}{public}.", "You're {local} on this network{public}."],
@@ -373,7 +400,8 @@ def clean(raw):
     t = re.sub(r"[?!.…]+$", "", t).strip(" ,")
     for _ in range(2):
         t = re.sub(r"^(please|pls|can you|could you|would you|will you|can u|kindly|hey|okay|ok|so|um|uh|just)\b[\s,]*", "", t)
-    t = re.sub(r"\s*\b(please|pls|for me|real quick|quickly)$", "", t).strip(" ,")
+    t = re.sub(r"\s*\b(please|pls|for me|real quick|quickly|bro|man|dude|yaar|boss|buddy|mate|na|no)$", "", t).strip(" ,")
+    t = re.sub(r"^(yo|bro|dude|man|yaar|arre)\b[\s,]*", "", t)
     return re.sub(r"\s+", " ", t)
 
 
@@ -779,6 +807,39 @@ def k_open(t):
     return None                  # no such app here: Claude can work out what you meant
 
 
+def k_popup(t):
+    """The browser video as a small pop-up on the TV (tv-pip, if you have it)."""
+    pip = shutil.which("tv-pip") or (os.path.join(HOME, ".local/bin/tv-pip") if os.access(os.path.join(HOME, ".local/bin/tv-pip"), os.X_OK) else None)
+    if not pip:
+        return None
+    if re.fullmatch(r"(close|stop|end|kill|bring back|get rid of|remove) (the |this |that )?(video )?(pop ?up|pip|picture in picture|mini ?player)"
+                    r"( video)?|bring (the |this )?video back( to (the )?(browser|laptop|chrome))?", t):
+        run([pip, "off"], timeout=10)
+        return reply("pip", say("pip_off"))
+    if re.fullmatch(r"(pop|put|throw|send|move|play|show) (the |this |that |my )?(video|youtube|yt|youtube video)( out)?"
+                    r"( (to|on|onto) (the )?(tv|telly|other screen|second screen|big screen))?|picture in picture( mode)?|pip( mode)?|"
+                    r"(open|start|show) (the |a )?(pop ?up|mini ?player|pip)( (on|to) (the )?tv)?", t):
+        code, _ = run([pip, "on"], timeout=10)
+        return reply("pip", say("pip_on")) if code == 0 else None
+
+
+def k_goto(t):
+    """"go to youtube", "take me to github.com": a site you named, in the browser."""
+    m = re.fullmatch(r"(go to|take me to|navigate to|head to|open up) (.+?)( in (chrome|the browser|firefox))?", t)
+    if not m:
+        return None
+    what = m.group(2).strip()
+    site = SITES.get(what) or SITES.get(what.replace(".com", ""))
+    if not site and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+(/\S*)?", what):
+        site = "https://" + what
+    if not site:
+        return None
+    if not online():
+        return reply("need_online", say("need_online"))
+    run([os.path.join(BIN, "friday-web"), "open", site])
+    return reply("open", say("open_site", site=what.title() if len(what) > 3 else what.upper()))
+
+
 def k_search(t):
     m = re.fullmatch(r"(google|search (the web |google )?(for )?|look up on google |search for )(.+)", t)
     if not m:
@@ -1096,6 +1157,11 @@ def k_window(t):
         if re.fullmatch(pat, t):
             code, _ = run([wm, "window", act])
             return reply("window", say(phrase)) if code == 0 else None
+    if re.fullmatch(r"(move|send|throw|put|shift|push) (it|this|that|this window|the window|this app|the app)( over)? (to|on|onto) (the )?"
+                    r"(tv|telly|other (screen|monitor|display)|second (screen|monitor|display)|external (screen|monitor|display)|"
+                    r"big screen|laptop( screen)?|main (screen|monitor|display))", t):
+        code, _ = run([wm, "window", "screen"])
+        return reply("window", say("win_screen")) if code == 0 else None
     m = re.fullmatch(r"(move|send|throw) (it|this|this window|the window|that) to (workspace )?(\d{1,2}|[a-z]+)", t)
     if m:
         n = num(m.group(4))
@@ -1363,7 +1429,7 @@ def k_usage(t):
 
 
 SKILLS = [k_smalltalk, k_time, k_date, k_timer, k_alarm, k_remind, k_reminders, k_focus, k_volume, k_brightness, k_media,
-          k_desktop, k_window, k_search, k_open, k_battery, k_network, k_system, k_usage, k_weather, k_random,
+          k_desktop, k_window, k_popup, k_goto, k_search, k_open, k_battery, k_network, k_system, k_usage, k_weather, k_random,
           k_currency, k_convert, k_calc]
 
 
@@ -1374,6 +1440,7 @@ def main():
     t = clean(RAW)
     if len(t) > 140 or "\n" in RAW.strip():
         decline()                              # long or multi-line: not a basic task
+    compound(t)
     for skill in SKILLS:
         try:
             skill(t)                           # a skill that handles it prints and exits
@@ -1384,6 +1451,58 @@ def main():
     if not online() and not offline_brain():
         reply("offline", say("offline"))
     decline()                                  # Claude, or offline: Friday's on-device model (friday-fallback)
+
+
+# "open chrome and go to youtube", "pause the music then lock the screen": each part done on-device, in order.
+# Only splits when every part starts like a command, so "remind me to call mom and dad" stays one request.
+VERB = (r"(open|launch|start|close|quit|play|pause|resume|stop|skip|next|previous|mute|unmute|turn|set|raise|lower|increase|"
+        r"decrease|volume|brightness|go|switch|take|move|send|throw|put|lock|search|google|show|maximi[sz]e|minimi[sz]e|"
+        r"full ?screen|focus|pop|bring|make|navigate|head)\b")
+
+
+def t_reroute(t):
+    for skill in SKILLS:
+        skill(t)
+    decline()
+
+
+def compound(t):
+    if os.environ.get("FRIDAY_LOCAL_PART"):
+        return
+    parts = [p.strip(" ,") for p in re.split(r",?\s+(?:and then|and also|and|then|after that)\s+|,\s+", t) if p.strip(" ,")]
+    if len(parts) < 2 or len(parts) > 4 or not all(re.match(VERB, p) for p in parts):
+        return
+    if re.match(r"(remind|set (a |an )?(timer|alarm|reminder)|message|text|send (a )?(message|mail|email)|email|tell)", t):
+        return
+    # "open chrome and go to youtube": the site opens in your browser anyway, so don't open an empty window first
+    if re.fullmatch(r"(open|launch|start) (up )?(the )?(chrome|google chrome|browser|firefox|the browser)", parts[0]) and \
+            re.match(r"(go to|open|navigate to|head to|take me to|search|google)\b", parts[1]):
+        parts = parts[1:]
+        if len(parts) == 1:
+            parts[0] = re.sub(r"^open (up )?", "go to ", parts[0])
+            os.environ["FRIDAY_LOCAL_PART"] = "1"
+            return t_reroute(parts[0])
+    flags = [a for a in ARGS[:ARGS.index("--")]] if "--" in ARGS else []
+    done, says = [], []
+    for i, p in enumerate(parts):
+        try:
+            r = subprocess.run([sys.executable, os.path.abspath(__file__)] + flags + ["--", p], capture_output=True, text=True,
+                               timeout=12, env=dict(os.environ, FRIDAY_LOCAL_PART="1"))
+            res = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        except Exception:
+            res = {}
+        if not res.get("handled"):
+            if not done:
+                return                                         # first part isn't ours: Claude takes the whole thing
+            # what's done stays done; Claude gets the rest, with what already happened as context
+            print(json.dumps({"handled": False, "online": online(), "rest": " and ".join(parts[i:]),
+                              "done": ["User: %s\nFriday (on-device): %s" % (q, a) for q, a in done]}))
+            sys.exit(0)
+        done.append((p, res.get("text", "")))
+        says.append(res.get("say") or res.get("text", ""))
+    text = " ".join(a for _, a in done)
+    print(json.dumps({"handled": True, "intent": "compound", "text": text, "say": " ".join(says), "listen": False}))
+    sys.exit(0)
 
 
 def offline_brain():

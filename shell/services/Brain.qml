@@ -362,6 +362,13 @@ Singleton {
                 root.pendingAfterLogin = t;
                 return;
             }
+            // part of it was done on-device ("open chrome and <something only Claude can do>"): Claude gets the
+            // rest, with what already happened as context, so it isn't done twice
+            if (r && r.done && r.done.length > 0 && r.rest) {
+                root.localNotes = [...root.localNotes, ...r.done].slice(-6);
+                root.launch(String(r.rest));
+                return;
+            }
             root.launch(t);
             return;
         }
