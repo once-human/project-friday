@@ -53,6 +53,8 @@ S = [
     ("stt-threads", "FRIDAY_STT_THREADS", None, "auto", "CPU threads speech recognition may use (auto = half, max 4)", True),
     ("voice-unload", "FRIDAY_VOICE_UNLOAD", None, "5", "minutes before unused speech models leave memory (the wake word keeps "
      "recognition loaded)", True),
+    ("mic-clean", "FRIDAY_MIC_CLEAN", ["on", "off"], "on", "clean up the mic with WebRTC noise suppression and auto gain "
+     "(like Chrome does), so normal or soft speech is understood", True),
     ("voice-debug", "FRIDAY_VOICE_DEBUG", ["0", "1"], "0", "log what you say and every wake-word guess to the voice log", True),
     # -- you
     ("name", "FRIDAY_NAME", None, "", "what Friday calls you (empty = first name on your account)", False),

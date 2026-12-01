@@ -55,7 +55,13 @@ NEURAL_HZ = 24000
 PAUSE_NEURAL = float(os.environ.get("FRIDAY_PAUSE_NEURAL", "0.12"))      # the neural voice breathes on its own
 NO_SPEECH_TIMEOUT = 6.0
 MAX_UTTERANCE = 25.0
-MAX_GAIN = float(os.environ.get("FRIDAY_MAX_GAIN", "10"))       # software gain ceiling for quiet mics
+# Clean mic: hear you through WebRTC noise suppression + automatic gain (what Chrome does for ChatGPT/Claude voice),
+# so normal or soft speech stands out from fan and room noise. Falls back to the plain mic if unavailable.
+MIC_CLEAN = os.environ.get("FRIDAY_MIC_CLEAN", "on") != "off"
+CLEAN_SOURCE = "friday_clean_mic"
+# Software gain ceiling for quiet mics. The clean mic's noise floor is ~15x lower, so soft speech can be lifted
+# much further before the hiss gets loud (Mic.clean_source raises it to 30 once that mic is in use).
+MAX_GAIN = float(os.environ.get("FRIDAY_MAX_GAIN", "10"))
 DEBUG = os.environ.get("FRIDAY_VOICE_DEBUG", "") == "1"
 # Efficiency: speech models leave memory after this many minutes unused (the wake word keeps Whisper loaded,
 # since it needs it), and transcription uses at most this many CPU threads (leave the rest for you).
@@ -190,16 +196,53 @@ class Mic:
         self.proc = None
         self.thread = None
 
+    @staticmethod
+    def _use_clean():
+        global MAX_GAIN
+        if "FRIDAY_MAX_GAIN" not in os.environ:
+            MAX_GAIN = 30.0
+        return CLEAN_SOURCE
+
+    @staticmethod
+    def clean_source():
+        """A noise-suppressed copy of your default mic (PipeWire's WebRTC echo-cancel filter), created once and
+        shared across Friday restarts. It follows whichever mic is default, never becomes the default itself,
+        and sits idle (mic released) whenever nothing records from it. None if it can't be made."""
+        if not MIC_CLEAN or not shutil.which("pactl"):
+            return None
+        def exists():
+            r = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=5)
+            return any(l.split("\t")[1:2] == [CLEAN_SOURCE] for l in r.stdout.splitlines())
+        try:
+            if exists():
+                return Mic._use_clean()
+            r = subprocess.run(["pactl", "load-module", "module-echo-cancel", "aec_method=webrtc",
+                                "source_name=" + CLEAN_SOURCE, "sink_name=friday_clean_out",
+                                'aec_args="noise_suppression=true gain_control=true high_pass_filter=true"',
+                                "source_properties=node.description='Friday clean mic' priority.session=0 priority.driver=0",
+                                "sink_properties=node.description='Friday echo reference' priority.session=0 priority.driver=0"],
+                               capture_output=True, text=True, timeout=8)
+            if r.returncode == 0 and exists():
+                log("mic: WebRTC noise suppression on (%s)" % CLEAN_SOURCE)
+                return Mic._use_clean()
+            log("mic: noise suppression unavailable, using the plain mic:", (r.stderr or r.stdout).strip()[:160])
+        except Exception as e:
+            log("mic: noise suppression unavailable, using the plain mic:", e)
+        return None
+
     def cmd(self):
+        target = self.clean_source()
         # Raw PCM only. PipeWire 1.6+ writes a Sun .au file (a header plus big-endian samples) to stdout unless
         # told --raw, which reads as pure noise here: the wake word then never fires. Old pw-record without
         # --raw falls through to parecord, which has always been raw.
         if shutil.which("pw-record"):
             help_text = subprocess.run(["pw-record", "--help"], capture_output=True, text=True).stdout
             if "--raw" in help_text:
-                return ["pw-record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+                return ["pw-record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16"] + \
+                       (["--target", target] if target else []) + ["-"]
         if shutil.which("parecord"):
-            return ["parecord", "--raw", "--rate=%d" % RATE, "--channels=1", "--format=s16le"]
+            return ["parecord", "--raw", "--rate=%d" % RATE, "--channels=1", "--format=s16le"] + \
+                   (["--device=" + target] if target else [])
         return None
 
     def start(self):
