@@ -3,7 +3,8 @@
 #   prompt : $FRIDAY_PROMPT, or stdin
 #   env    : FRIDAY_SESSION  resume a previous session id (follow-ups keep full context)
 #            FRIDAY_SURFACE  overlay (default) | sidebar
-#            FRIDAY_MODEL    model for `claude --model` (optional; can also live in config.env)
+#            FRIDAY_MODEL    default model (sonnet); FRIDAY_EFFORT default effort (medium). "use opus" / "high effort"
+#                            in a request switches for that chat (friday-model)
 #            CLAUDE_BIN      explicit path to the claude binary (optional)
 FRIDAY_HOME="${FRIDAY_HOME:-$HOME/.local/share/friday}"
 export FRIDAY_HOME
@@ -132,12 +133,11 @@ args=(-p --output-format stream-json --verbose --include-partial-messages
       --add-dir "$HOME"
       --allowedTools "Read,Glob,Grep,WebSearch,WebFetch"
       --append-system-prompt "$SURFACE")
-if [ "${FRIDAY_VOICE:-}" = "1" ]; then
-  # Conversation needs speed: voice turns use a fast model unless you choose otherwise.
-  args+=(--model "${FRIDAY_VOICE_MODEL:-sonnet}")
-elif [ -n "${FRIDAY_MODEL:-}" ]; then
-  args+=(--model "$FRIDAY_MODEL")
-fi
+# Model and effort: Sonnet at medium unless you ask for another ("use opus", "high effort"); a choice you make
+# sticks for the rest of that chat (friday-model).
+read -r MODEL EFFORT < <(FRIDAY_SESSION="${FRIDAY_SESSION:-}" FRIDAY_VOICE="${FRIDAY_VOICE:-}" FRIDAY_MODEL="${FRIDAY_MODEL:-}" \
+  FRIDAY_VOICE_MODEL="${FRIDAY_VOICE_MODEL:-}" FRIDAY_EFFORT="${FRIDAY_EFFORT:-}" "$FRIDAY_HOME/bin/friday-model" "$PROMPT" 2>/dev/null)
+args+=(--model "${MODEL:-sonnet}" --effort "${EFFORT:-medium}")
 [ -n "${FRIDAY_SESSION:-}" ] && args+=(--resume "$FRIDAY_SESSION")
 
 cd "$FRIDAY_HOME" || fail 'Friday home missing.'

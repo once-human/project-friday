@@ -26,8 +26,10 @@ S = [
     ("brain", "FRIDAY_BRAIN", ["auto", "claude", "local"], "auto",
      "auto: Claude, and the offline model when you're offline or out of usage · claude: Claude only · local: the model "
      "on this laptop for everything (no Claude usage, works offline)", False),
-    ("claude-model", "FRIDAY_MODEL", None, "", "Claude model for typed requests (sonnet, opus, haiku…; empty = your Claude Code default)", False),
-    ("voice-claude-model", "FRIDAY_VOICE_MODEL", None, "sonnet", "Claude model for spoken conversations (fast)", False),
+    ("claude-model", "FRIDAY_MODEL", None, "sonnet", "Claude model Friday uses (say \"use opus\" in a request to switch for that chat)", False),
+    ("claude-effort", "FRIDAY_EFFORT", ["low", "medium", "high", "xhigh", "max"], "medium",
+     "how hard Claude thinks (say \"high effort\" in a request to switch for that chat)", False),
+    ("voice-claude-model", "FRIDAY_VOICE_MODEL", None, "", "a different model for spoken conversations (empty = same as above)", False),
     ("local-model", "FRIDAY_LOCAL_MODEL", None, "", "the offline brain's Ollama model (empty = the best one you've pulled; "
      "project-friday offline setup picks one)", False),
     ("local-url", "FRIDAY_LOCAL_URL", None, "", "use another local model server instead (llama.cpp, LM Studio: an OpenAI-style URL)", False),

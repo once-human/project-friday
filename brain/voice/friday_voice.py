@@ -446,6 +446,35 @@ class Engines:
                 self.neural_ok = False
         return self.neural_ok
 
+    def heal_neural(self):
+        """Microsoft rejects old edge-tts releases (HTTP 403) whenever it rotates its Edge client version, which
+        silently drops Friday to the Piper voice for good. Update edge-tts in the background (at most every 6 h)
+        and import the fresh copy on the next sentence."""
+        stamp = os.path.join(CACHE, "edge-tts-update")
+        try:
+            if time.time() - os.path.getmtime(stamp) < 6 * 3600:
+                return
+        except OSError:
+            pass
+        try:
+            open(stamp, "w").close()
+        except OSError:
+            return
+
+        def go():
+            env = dict(os.environ, PATH=os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", ""))
+            cmd = (["uv", "pip", "install", "-q", "-U", "--python", sys.executable, "edge-tts"] if shutil.which("uv", path=env["PATH"])
+                   else [sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts"])
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+            if r.returncode == 0:
+                for k in [k for k in sys.modules if k == "edge_tts" or k.startswith("edge_tts.")]:
+                    del sys.modules[k]
+                self.neural_down_until = 0
+                log("natural voice: updated edge-tts after a 403; back on the natural voice")
+            else:
+                log("natural voice: edge-tts update failed:", (r.stderr or r.stdout).strip()[-200:])
+        threading.Thread(target=go, daemon=True).start()
+
     def synth_neural(self, text):
         """Speak text with the neural voice. Returns (s16 mono PCM at 24 kHz, [(seconds, word), …])."""
         import edge_tts
@@ -503,6 +532,8 @@ class Engines:
             except Exception as e:
                 self.neural_down_until = time.time() + 90
                 log("natural voice unavailable (%s); Piper for the next 90 s" % (repr(e)[:160]))
+                if "403" in repr(e):
+                    self.heal_neural()
         self.load_piper()
         if self.piper is None:
             return b"", [0.0] * len(words), "none"

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""friday-model — which Claude model and effort a Friday turn runs on.
+
+    friday-model "<request text>"      prints:  <model> <effort>
+
+Default: Sonnet at medium effort (FRIDAY_MODEL / FRIDAY_EFFORT in config.env change the default; voice turns use
+FRIDAY_VOICE_MODEL if set). Saying so in the request switches it, and the choice sticks for the rest of that
+conversation (a new chat goes back to the default):
+    "use opus …", "with opus", "ask opus", "switch to opus", "opus please"     -> opus
+    "back to sonnet", "use haiku" …                                           -> that model
+    "high effort", "max effort", "effort low", "think harder", "think hard"    -> that effort
+FRIDAY_SESSION (set when continuing a chat) is what makes a choice sticky.
+"""
+import json
+import os
+import re
+import sys
+import time
+
+MODELS = ("opus", "sonnet", "haiku", "fable")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+RT = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp/friday-%d" % os.getuid(), "friday")
+STATE = os.path.join(RT, "model.json")
+STICK_FOR = 3 * 3600          # a chat left alone this long starts fresh anyway
+
+
+def asked(text):
+    t = text.lower()
+    model = effort = None
+    m = re.search(r"\b(?:use|using|with|via|on|ask|switch(?:ing)? to|go(?:ing)? to|back to|try|run (?:it |this )?(?:on|with))"
+                  r"\s+(?:claude\s+)?(?:the\s+)?(" + "|".join(MODELS) + r")\b", t) or \
+        re.search(r"\b(" + "|".join(MODELS) + r")\s+(?:please|mode|for this|for that|instead)\b", t)
+    if m:
+        model = m.group(1)
+    m = re.search(r"\b(low|medium|high|extra[ -]?high|x-?high|max(?:imum)?)\s+effort\b|\beffort\s+(?:to\s+|at\s+|of\s+)?"
+                  r"(low|medium|high|extra[ -]?high|x-?high|max(?:imum)?)\b", t)
+    if m:
+        e = (m.group(1) or m.group(2)).replace(" ", "").replace("-", "")
+        effort = {"extrahigh": "xhigh", "maximum": "max"}.get(e, e)
+    elif re.search(r"\bthink (?:really |very )?hard(?:er)?\b|\bultrathink\b", t):
+        effort = "high"
+    return model, effort
+
+
+def main():
+    text = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.read()
+    voice = os.environ.get("FRIDAY_VOICE") == "1"
+    model = (os.environ.get("FRIDAY_VOICE_MODEL") if voice else None) or os.environ.get("FRIDAY_MODEL") or "sonnet"
+    effort = os.environ.get("FRIDAY_EFFORT") or "medium"
+    continuing = bool(os.environ.get("FRIDAY_SESSION"))
+    saved = {}
+    try:
+        with open(STATE) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if continuing and time.time() - saved.get("t", 0) < STICK_FOR:
+        model = saved.get("model") or model
+        effort = saved.get("effort") or effort
+    else:
+        saved = {}                                                   # a new chat, or one left alone for hours
+    want_model, want_effort = asked(text)
+    default_model = (os.environ.get("FRIDAY_VOICE_MODEL") if voice else None) or os.environ.get("FRIDAY_MODEL") or "sonnet"
+    if want_model == default_model and not want_effort:          # "back to sonnet": back to the defaults entirely
+        model, effort = default_model, os.environ.get("FRIDAY_EFFORT") or "medium"
+        saved = {}
+    elif want_model or want_effort:
+        model = want_model or model
+        effort = want_effort or effort
+        saved = {"model": want_model or saved.get("model"), "effort": want_effort or saved.get("effort")}
+    try:
+        os.makedirs(RT, mode=0o700, exist_ok=True)
+        if saved.get("model") or saved.get("effort"):
+            saved["t"] = time.time()
+            with open(STATE, "w") as f:
+                json.dump(saved, f)
+        elif os.path.exists(STATE):
+            os.unlink(STATE)
+    except OSError:
+        pass
+    if effort not in EFFORTS:
+        effort = "medium"
+    print(model, effort)
+
+
+if __name__ == "__main__":
+    main()
